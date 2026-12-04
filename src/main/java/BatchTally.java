@@ -58,8 +58,7 @@ public class BatchTally {
             tasks.add(() -> processFile(file));
         }
 
-        ExecutorService executor = Executors.newFixedThreadPool(threads);
-        try {
+        try (ExecutorService executor = Executors.newFixedThreadPool(threads)) {
             List<Future<FileResult>> futures =
                     executor.invokeAll(tasks, TASK_TIMEOUT_MINUTES, TimeUnit.MINUTES);
             Map<String, Long> totals = new HashMap<>();
@@ -94,16 +93,6 @@ public class BatchTally {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw e;
-        } finally {
-            executor.shutdownNow();
-            try {
-                if (!executor.awaitTermination(TASK_TIMEOUT_MINUTES, TimeUnit.MINUTES)) {
-                    throw new IllegalStateException("File workers did not stop after cancellation");
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw e;
-            }
         }
     }
 
@@ -244,12 +233,15 @@ public class BatchTally {
                                 + " (expected " + expected.poolNotes() + ")");
                     }
                 }
-            } catch (Exception e) {
+            } catch (IOException | TimeoutException | RuntimeException e) {
                 wrong++;
                 failed++;
                 if (shown++ < 10) {
                     System.out.println("run " + run + ": failed: " + e.getMessage());
                 }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw e;
             }
         }
 
