@@ -26,9 +26,12 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 public class BatchTally {
 
-    static final int FILES = 150;
-    static final int RECORDS_PER_FILE = 60;
-    static final Path DATA = Paths.get("data");
+    private static final int GENERATED_FILE_COUNT = 150;
+    private static final int GENERATED_RECORDS_PER_FILE = 60;
+    private static final Path DATA_DIRECTORY = Paths.get("data");
+    private static final int DEFAULT_RUN_THREADS = 8;
+    private static final int DEFAULT_STRESS_RUNS = 200;
+    private static final int DEFAULT_STRESS_THREADS = 16;
     private static final long TASK_TIMEOUT_MINUTES = 1;
 
     static final AtomicInteger READERS_OPENED = new AtomicInteger();
@@ -38,21 +41,26 @@ public class BatchTally {
         String command = args.length == 0 ? "run" : args[0];
         switch (command) {
             case "run" -> new BatchTally().runOnce(
-                    args.length > 1 ? Integer.parseInt(args[1]) : 8);
+                    args.length > 1 ? Integer.parseInt(args[1]) : DEFAULT_RUN_THREADS);
             case "stress" -> stress(
-                    args.length > 1 ? Integer.parseInt(args[1]) : 200,
-                    args.length > 2 ? Integer.parseInt(args[2]) : 16);
+                    args.length > 1 ? Integer.parseInt(args[1]) : DEFAULT_STRESS_RUNS,
+                    args.length > 2 ? Integer.parseInt(args[2]) : DEFAULT_STRESS_THREADS);
             case "generate" -> generate();
             default -> throw new IllegalArgumentException("Unknown command: " + command);
         }
     }
 
     static TallyResult tally(int threads) throws IOException, InterruptedException, TimeoutException {
+        return tally(DATA_DIRECTORY, threads);
+    }
+
+    static TallyResult tally(Path dataDirectory, int threads)
+            throws IOException, InterruptedException, TimeoutException {
         if (threads < 1) {
             throw new IllegalArgumentException("Thread count must be at least 1");
         }
 
-        List<Path> files = listData();
+        List<Path> files = listData(dataDirectory);
         List<Callable<FileResult>> tasks = new ArrayList<>(files.size());
         for (Path file : files) {
             tasks.add(() -> processFile(file));
@@ -163,27 +171,12 @@ public class BatchTally {
     private static BufferedReader openLog(Path file) throws IOException {
         BufferedReader source = Files.newBufferedReader(file, StandardCharsets.UTF_8);
         READERS_OPENED.incrementAndGet();
-        return new BufferedReader(source) {
-            private final AtomicBoolean closed = new AtomicBoolean();
-
-            @Override
-            public void close() throws IOException {
-                if (closed.compareAndSet(false, true)) {
-                    try {
-                        super.close();
-                    } finally {
-                        READERS_CLOSED.incrementAndGet();
-                    }
-                } else {
-                    super.close();
-                }
-            }
-        };
+        return new CountingBufferedReader(source);
     }
 
-    private static List<Path> listData() throws IOException {
+    private static List<Path> listData(Path dataDirectory) throws IOException {
         List<Path> files = new ArrayList<>();
-        try (DirectoryStream<Path> stream = Files.newDirectoryStream(DATA, "*.log")) {
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(dataDirectory, "*.log")) {
             for (Path file : stream) {
                 files.add(file);
             }
@@ -210,7 +203,7 @@ public class BatchTally {
             throw new IllegalArgumentException("Thread count must be at least 1");
         }
 
-        Expected expected = readExpected();
+        Expected expected = readExpected(DATA_DIRECTORY);
         READERS_OPENED.set(0);
         READERS_CLOSED.set(0);
         int wrong = 0;
@@ -218,13 +211,17 @@ public class BatchTally {
         int shown = 0;
 
         for (int run = 0; run < runs; run++) {
+            int openedBefore = READERS_OPENED.get();
+            int closedBefore = READERS_CLOSED.get();
+            boolean wrongRun = false;
+            boolean failedRun = false;
             try {
                 TallyResult result = tally(threads);
                 boolean bad = result.grandTotal() != expected.grandTotal()
                         || result.poolFares() != expected.poolFares()
                         || result.warnings().size() != expected.poolNotes();
                 if (bad) {
-                    wrong++;
+                    wrongRun = true;
                     if (shown++ < 10) {
                         System.out.println("run " + run + ": grand " + result.grandTotal()
                                 + " (expected " + expected.grandTotal() + "), pool fares "
@@ -233,15 +230,39 @@ public class BatchTally {
                                 + " (expected " + expected.poolNotes() + ")");
                     }
                 }
-            } catch (IOException | TimeoutException | RuntimeException e) {
-                wrong++;
-                failed++;
+            } catch (IOException | TimeoutException e) {
+                wrongRun = true;
+                failedRun = true;
                 if (shown++ < 10) {
                     System.out.println("run " + run + ": failed: " + e.getMessage());
+                }
+            } catch (RuntimeException e) {
+                wrongRun = true;
+                failedRun = true;
+                if (shown++ < 10) {
+                    System.out.println("run " + run + ": unexpected failure: " + e);
+                    e.printStackTrace(System.err);
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw e;
+            }
+
+            int opened = READERS_OPENED.get() - openedBefore;
+            int closed = READERS_CLOSED.get() - closedBefore;
+            if (opened != closed) {
+                wrongRun = true;
+                failedRun = true;
+                if (shown++ < 10) {
+                    System.out.println("run " + run + ": reader counts do not match ("
+                            + opened + " opened, " + closed + " closed)");
+                }
+            }
+            if (wrongRun) {
+                wrong++;
+            }
+            if (failedRun) {
+                failed++;
             }
         }
 
@@ -251,8 +272,8 @@ public class BatchTally {
                 + ", closed: " + READERS_CLOSED.get());
     }
 
-    private static Expected readExpected() throws IOException {
-        String[] fields = Files.readString(DATA.resolve("EXPECTED.txt"), StandardCharsets.UTF_8)
+    static Expected readExpected(Path dataDirectory) throws IOException {
+        String[] fields = Files.readString(dataDirectory.resolve("EXPECTED.txt"), StandardCharsets.UTF_8)
                 .trim()
                 .split(",", -1);
         if (fields.length != 3) {
@@ -269,8 +290,8 @@ public class BatchTally {
     }
 
     private static void generate() throws IOException {
-        Files.createDirectories(DATA);
-        try (DirectoryStream<Path> stream = Files.newDirectoryStream(DATA, "*.log")) {
+        Files.createDirectories(DATA_DIRECTORY);
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(DATA_DIRECTORY, "*.log")) {
             for (Path file : stream) {
                 Files.delete(file);
             }
@@ -281,11 +302,11 @@ public class BatchTally {
         long expectedPoolFares = 0;
         Set<String> expectedWarnings = new HashSet<>();
 
-        for (int fileIndex = 0; fileIndex < FILES; fileIndex++) {
+        for (int fileIndex = 0; fileIndex < GENERATED_FILE_COUNT; fileIndex++) {
             StringBuilder contents = new StringBuilder();
             int hour = fileIndex % 15 + 6;
 
-            for (int recordIndex = 0; recordIndex < RECORDS_PER_FILE; recordIndex++) {
+            for (int recordIndex = 0; recordIndex < GENERATED_RECORDS_PER_FILE; recordIndex++) {
                 String driver = String.format("DRIVER_%02d", random.nextInt(12) + 1);
                 String trip = String.format("T%03d-%02d", fileIndex + 1, recordIndex + 1);
                 long fare = 1500 + random.nextInt(6000);
@@ -303,16 +324,16 @@ public class BatchTally {
                 }
             }
             Files.writeString(
-                    DATA.resolve(String.format("trips_%03d_h%02d.log", fileIndex + 1, hour)),
+                    DATA_DIRECTORY.resolve(String.format("trips_%03d_h%02d.log", fileIndex + 1, hour)),
                     contents,
                     StandardCharsets.UTF_8);
         }
 
         Files.writeString(
-                DATA.resolve("EXPECTED.txt"),
+                DATA_DIRECTORY.resolve("EXPECTED.txt"),
                 expectedGrand + "," + expectedPoolFares + "," + expectedWarnings.size() + "\n",
                 StandardCharsets.UTF_8);
-        System.out.println("Generated " + FILES + " files. Expected: grand total "
+        System.out.println("Generated " + GENERATED_FILE_COUNT + " files. Expected: grand total "
                 + expectedGrand + ", pool fares " + expectedPoolFares + ", "
                 + expectedWarnings.size() + " pool settlement notes.");
     }
@@ -347,8 +368,28 @@ public class BatchTally {
     private record FileResult(
             Map<String, Long> driverTotals, long poolFares, Set<String> warnings) {}
 
-    private record TallyResult(
+    record TallyResult(
             Map<String, Long> driverTotals, long poolFares, Set<String> warnings, long grandTotal) {}
 
-    private record Expected(long grandTotal, long poolFares, int poolNotes) {}
+    record Expected(long grandTotal, long poolFares, int poolNotes) {}
+
+    private static final class CountingBufferedReader extends BufferedReader {
+        private final AtomicBoolean closed = new AtomicBoolean();
+
+        private CountingBufferedReader(BufferedReader reader) {
+            super(reader);
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (!closed.compareAndSet(false, true)) {
+                return;
+            }
+            try {
+                super.close();
+            } finally {
+                READERS_CLOSED.incrementAndGet();
+            }
+        }
+    }
 }

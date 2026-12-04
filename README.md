@@ -1,68 +1,51 @@
 # Odo Rides: Daily Driver Settlement
 
-Starter repository for the **Java Advanced** applied lab. Read the lab brief
-alongside this repository; it explains the business, what you must deliver, and how
-your work is assessed.
+A Java command-line application that reads daily trip logs and reports driver earnings
+for standard and pool rides. Amounts are reported in pesewas. Sample input files are
+provided in `data/`.
 
-## What this is
+## Running and testing
 
-This project reads the day's trip logs and totals what each driver earned, at different
-shares for standard and pool rides. The starter version had incorrect totals, worker
-crashes, and file-reader leaks under concurrent load. This version addresses those
-problems while keeping the earnings report unchanged.
+The application requires JDK 21 and has no runtime dependencies. Maven is required
+to run the JUnit tests.
 
-## Running it
+```shell
+# compile and run tests
+mvn test
 
-Plain Java, no external dependencies. You need JDK 21. Sample data is already in `data/`.
-
-```bash
+# compile the application manually
 javac -d target/classes src/main/java/BatchTally.java
 
-# run the job once and print the driver earnings (defaults to 8 threads)
+# settle the sample logs (default: 8 worker threads)
 java -cp target/classes BatchTally run
-java -cp target/classes BatchTally run 4     # optional number of threads
+java -cp target/classes BatchTally run 4
 
-# check the results over many runs against the known correct answer
-# (default 200 runs on 16 threads)
+# check expected aggregate results repeatedly (defaults: 200 runs, 16 threads)
 java -cp target/classes BatchTally stress
-java -cp target/classes BatchTally stress 500 8     # runs, then threads
+java -cp target/classes BatchTally stress 500 8
 
-# regenerate the sample data (optional; rewrites data/ and the expected answer)
+# regenerate sample logs and data/EXPECTED.txt
 java -cp target/classes BatchTally generate
 ```
 
-Run `stress` first, before changing anything. It is your evidence: note how many runs
-come out wrong, how many had a worker thread crash, and the count of log readers opened
-and closed. Run it again after each fix.
-
-## What to hand in
-
-See the lab brief: DIAGNOSIS.md, committed before your first code change and using the
-stress results as evidence; a corrected version that is right under load, with before and
-after stress results; a short design rationale; and one improvement. You will talk
-through your work in a live review.
+The stress command checks the aggregate earnings total, pool fares, pool settlement
+note count, and reader open/close balance on each run. The JUnit suite also verifies
+known per-driver totals for the sample data. The `generate` command replaces the
+existing `*.log` files and `EXPECTED.txt` in `data/`.
 
 ## Design decisions
 
-- Each worker builds totals for its own file. The main thread combines the results
-  after all files finish. I chose this over having workers update shared totals, even
-  with locks, because separate results avoid concurrent updates and are easier to check.
-- Readers use try-with-resources, so they close when reading finishes or fails.
-- The program checks each worker result and reports task errors or timeouts. It does
-  not print partial totals as a successful settlement.
-- Trip types are listed in an enum, and each type must provide its own settlement rule.
-  The compiler requires that rule when a new enum type is added. Unknown trip names in
-  a file are rejected instead of silently skipped.
-- To add a delivery type, add its enum value and settlement rule, then add or update
-  result fields, aggregation, report output, and tests if delivery needs new totals or
-  notes. The new enum rule is enforced by the compiler; the other changes must be
-  checked in tests.
-- The earnings report keeps the same labels, order, and pesewas units.
+- Each worker calculates local results for one log file. The calling thread merges
+  completed results, avoiding concurrent updates to shared totals.
+- Log readers use try-with-resources. Processing failures and timeouts are surfaced
+  instead of returning a partial settlement report.
+- Trip types provide explicit settlement rules. The compiler requires each enum
+  constant to implement that rule, but it does not enforce updates to aggregation,
+  report output, or tests when a new trip type is introduced; those changes must be
+  made and verified separately.
+- Invalid records and unsupported trip types fail with file and line context. The
+  report retains its existing labels, order, and pesewas units.
 
-## One improvement
 
-The normal `run` command accepts an optional number of threads, such as `run 4`.
-If no number is given, it uses 8. This lets the operator tune how many files are read
-at the same time for the machine and workload. It can reduce settlement time on busy
-days or avoid putting too much load on a smaller machine, without changing the code.
-
+## Improvement: Configurable worker concurrency
+The run command accepts an optional worker count and defaults to 8. This lets operators tune the fixed thread pool for the machine and workload: use fewer workers on resource-constrained systems or adjust concurrency when processing larger batches. It offers operational control without changing settlement rules or rebuilding the application; the earnings and report format remain unchanged.
