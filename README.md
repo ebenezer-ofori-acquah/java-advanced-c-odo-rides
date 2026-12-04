@@ -6,10 +6,10 @@ your work is assessed.
 
 ## What this is
 
-This is the settlement job that reads the day's trip logs and totals what each driver earned, at different shares for standard and pool rides. It passes casual use, but under load it is unreliable: the totals are
-sometimes wrong, now and then it crashes, and it leaks resources the longer it runs.
-Your job is to work out why, fix it properly, and prove it is fixed, without changing
-what it reports.
+This project reads the day's trip logs and totals what each driver earned, at different
+shares for standard and pool rides. The starter version had incorrect totals, worker
+crashes, and file-reader leaks under concurrent load. This version addresses those
+problems while keeping the earnings report unchanged.
 
 ## Running it
 
@@ -18,11 +18,12 @@ Plain Java, no external dependencies. You need JDK 21. Sample data is already in
 ```bash
 javac -d target/classes src/main/java/BatchTally.java
 
-# run the job once and print the driver earnings
+# run the job once and print the driver earnings (defaults to 8 threads)
 java -cp target/classes BatchTally run
+java -cp target/classes BatchTally run 4     # optional number of threads
 
-# reproduce the failures: runs the job many times and compares each result
-# with the known correct answer (default 200 runs on 16 threads)
+# check the results over many runs against the known correct answer
+# (default 200 runs on 16 threads)
 java -cp target/classes BatchTally stress
 java -cp target/classes BatchTally stress 500 8     # runs, then threads
 
@@ -43,13 +44,25 @@ through your work in a live review.
 
 ## Design decisions
 
-- Each worker reads one file and keeps its own totals and warnings. The main thread
-  combines those results after the workers finish. This avoids workers changing the
-  same totals at the same time.
-- Each log reader is closed with try-with-resources, even if a file has a problem.
-- The program checks every worker result. If a task fails or takes too long, the
-  settlement reports an error instead of printing partial totals as if they were complete.
-- Each trip type has its own settlement rule. An unknown type is reported as an error,
-  and a new type must define a rule before it can be processed.
+- Each worker builds totals for its own file. The main thread combines the results
+  after all files finish. I chose this over having workers update shared totals, even
+  with locks, because separate results avoid concurrent updates and are easier to check.
+- Readers use try-with-resources, so they close when reading finishes or fails.
+- The program checks each worker result and reports task errors or timeouts. It does
+  not print partial totals as a successful settlement.
+- Trip types are listed in an enum, and each type must provide its own settlement rule.
+  The compiler requires that rule when a new enum type is added. Unknown trip names in
+  a file are rejected instead of silently skipped.
+- To add a delivery type, add its enum value and settlement rule, then add or update
+  result fields, aggregation, report output, and tests if delivery needs new totals or
+  notes. The new enum rule is enforced by the compiler; the other changes must be
+  checked in tests.
 - The earnings report keeps the same labels, order, and pesewas units.
+
+## One improvement
+
+The normal `run` command accepts an optional number of threads, such as `run 4`.
+If no number is given, it uses 8. This lets the operator tune how many files are read
+at the same time for the machine and workload. It can reduce settlement time on busy
+days or avoid putting too much load on a smaller machine, without changing the code.
 
