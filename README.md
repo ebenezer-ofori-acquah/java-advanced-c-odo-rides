@@ -40,3 +40,16 @@ See the lab brief: DIAGNOSIS.md, committed before your first code change and usi
 stress results as evidence; a corrected version that is right under load, with before and
 after stress results; a short design rationale; and one improvement. You will talk
 through your work in a live review.
+
+## Design decisions
+
+- Each worker reads one file and keeps its own totals and warnings. The main thread
+  combines those results after the workers finish. This avoids workers changing the
+  same totals at the same time.
+- Each log reader is closed with try-with-resources, even if a file has a problem.
+- The program checks every worker result. If a task fails or takes too long, the
+  settlement reports an error instead of printing partial totals as if they were complete.
+- Each trip type has its own settlement rule. An unknown type is reported as an error,
+  and a new type must define a rule before it can be processed.
+- The earnings report keeps the same labels, order, and pesewas units.
+
